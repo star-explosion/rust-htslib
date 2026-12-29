@@ -1,0 +1,210 @@
+name: Verify ARM64 paired BAM sequence decoding against samtools and the parent commit
+on:
+  push:
+    branches: ['verify/seq-bytes-arm-19f7679']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 19f7679b244b907503f54ceb98816d0693452df4
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm the project revision and fixture sizes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 19f7679b244b907503f54ceb98816d0693452df4
+          test "$(git rev-parse HEAD^)" = 66ac747bff5fd71b97c5d384aaa9a5938ab92a20
+          git diff --check HEAD^ HEAD
+          test "$(uname -m)" = aarch64
+          git rev-parse HEAD HEAD^
+          lscpu
+          # The upstream Pixi manifest and lock only target x86_64.
+          sed -i 's/^platforms = \["linux-64"\]$/platforms = ["linux-aarch64"]/' pixi.toml
+          grep -Fx 'platforms = ["linux-aarch64"]' pixi.toml
+          mv pixi.lock pixi.x86.lock
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/daler/pybedtools/efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1/pybedtools/test/data/x.bam -o x.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/deeptools/deepTools/b83f1706e5bc0d9d66a03a417b027e9b5f0c2c75/pydeeptools/deeptools/test/test_data/paired_chr2L.bam -o paired.bam
+          test "$(stat -c %s x.bam)" = 1932594
+          test "$(stat -c %s paired.bam)" = 512363
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
+        with:
+          locked: false
+          cache: false
+      - name: Install native libraries
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libssl-dev libbz2-dev liblzma-dev libcurl4-openssl-dev samtools
+          samtools --version | sed -n '1p'
+      - name: Verify two additional real BAM fixtures
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/samtools/htsjdk/0c954897a52fd826d1a214531a47225b4629d94a/src/test/resources/htsjdk/samtools/cram/CEUTrio.HiSeq.WGS.b37.NA12878.20.first.8000.bam -o trio.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/samtools/htsjdk/0c954897a52fd826d1a214531a47225b4629d94a/src/test/resources/htsjdk/samtools/longreads/NA12878.m64020_190210_035026.chr21.5011316.5411316.unmapped.bam -o long.bam
+          test "$(stat -c %s trio.bam)" = 979232
+          test "$(stat -c %s long.bam)" = 2208342
+      - name: Build the parent and candidate under the same Cargo lockfile
+        run: |
+          set -euo pipefail
+          pixi run rustc --version
+          mkdir -p examples
+          cat > examples/compare.rs <<'RS'
+          use rust_htslib::bam::{self, Read, Record};
+          use std::{hint::black_box, time::Instant, io::{self, BufRead, Write}};
+          
+          fn main() {
+              let args: Vec<String> = std::env::args().collect();
+              let p = &args[1];
+              let reps = args[2].parse::<usize>().unwrap();
+              if p == "synthetic" {
+                  let packed: Vec<u8> = (0..=255).collect();
+                  let bases = b"=ACMGRSVTWYHKDBN";
+                  for n in 0..=512 {
+                      let mut r=Record::new();
+                      r.set(b"x",None,&vec![b'A';n],&vec![30;n]);
+                      let mut s=r.seq();
+                      s.encoded=&packed;
+                      let got=s.as_bytes();
+                      assert_eq!(got.len(),n);
+                      assert!(got.iter().enumerate().all(|(i,b)| *b==s[i]));
+                  }
+                  let mut record = Record::new();
+                  for n in [131071usize, 3, 0, 151, 256, 255, 1, 0, 2] {
+                      let expected = bases.iter().copied().cycle().take(n).collect::<Vec<_>>();
+                      record.set(b"x", None, &expected, &vec![30; n]);
+                      assert_eq!(record.seq().as_bytes(), expected);
+                  }
+                  println!("READY synthetic 513 with 9 reuse checks");
+                  io::stdout().flush().unwrap();
+                  for line in io::stdin().lock().lines() {
+                      let n: usize=line.unwrap().parse().unwrap();
+                      let seq=bases.iter().copied().cycle().take(n).collect::<Vec<_>>();
+                      let mut r=Record::new();
+                      r.set(b"x",None,&seq,&vec![30;n]);
+                      let s=r.seq();
+                      assert_eq!(s.as_bytes(),seq);
+                      let t=Instant::now();
+                      for _ in 0..(10_000_000/n).min(200_000) {black_box(black_box(&s).as_bytes());}
+                      println!("{:.8}",t.elapsed().as_secs_f64()*1000.0);
+                      io::stdout().flush().unwrap();
+                  }
+                  return;
+              }
+              let mut reader = bam::Reader::from_path(p).unwrap();
+              if reps == 0 {
+                  let mut r = Record::new();
+                  let mut out = io::BufWriter::new(io::stdout().lock());
+                  while let Some(status) = reader.read(&mut r) {
+                      status.unwrap();
+                      let seq = r.seq();
+                      let bases = seq.as_bytes();
+                      assert_eq!(bases.len(), seq.len());
+                      assert!(bases.iter().enumerate().all(|(i, c)| seq[i] == *c));
+                      out.write_all(if bases.is_empty() { b"*" } else { &bases }).unwrap();
+                      out.write_all(b"\n").unwrap();
+                  }
+                  return;
+              }
+              let mut items = Vec::new();
+              let mut bases = 0;
+              for rec in reader.records() {
+                  let rec = rec.unwrap();
+                  bases += rec.seq_len();
+                  items.push(rec);
+              }
+              drop(reader);
+              println!("READY {} {} odd {}", items.len(), bases,items.iter().filter(|r|r.seq_len()%2!=0).count());
+              io::stdout().flush().unwrap();
+              for line in io::stdin().lock().lines() {
+                  let op = line.unwrap();
+                  let t = Instant::now();
+                  let mut total = 0;
+                  if op == "preloaded" {
+                      for _ in 0..reps {
+                          for r in &items {
+                              total += black_box(r.seq().as_bytes()).len();
+                          }
+                      }
+                  } else {
+                      let mut record = Record::new();
+                      let mut rdr = bam::Reader::from_path(p).unwrap();
+                      while let Some(result) = rdr.read(&mut record) {
+                          result.unwrap();
+                          if op == "decode" {
+                              total += black_box(record.seq().as_bytes()).len();
+                          } else {
+                              total += black_box(record.seq_len());
+                          }
+                      }
+                  }
+                  let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+                  assert_eq!(total, if op == "preloaded" { reps * bases } else { bases });
+                  println!("{:.8}",elapsed);
+                  io::stdout().flush().unwrap();
+              }
+          }
+          RS
+          git show HEAD^:src/bam/record.rs > src/bam/record.rs
+          git diff --exit-code HEAD^ -- src
+          pixi run cargo build --release --example compare
+          cp target/release/examples/compare original
+          pixi run cargo clean -p rust-htslib --release
+          git show HEAD:src/bam/record.rs > src/bam/record.rs
+          git diff --exit-code HEAD -- src
+          pixi run cargo build --locked --release --example compare
+          cp target/release/examples/compare proposed
+          ! cmp -s original proposed
+      - name: Check each sequence against samtools and single-base indexing
+        run: |
+          set -euo pipefail
+          cat > match.sh <<'SH'
+          set -euo pipefail
+          for f in test/test.bam test/test_spliced_reads.bam x.bam paired.bam trio.bam long.bam; do
+            samtools view "$f" | cut -f10 > expected.txt
+            for tag in original proposed; do
+              "./$tag" "$f" 0 > actual.txt
+              cmp expected.txt actual.txt
+            done
+            printf 'MATCH %s ' "$f"; wc -l <expected.txt
+          done
+          SH
+          pixi run bash match.sh
+      - name: Check 513 lengths and alternate release binaries for 16 pairs after warmup
+        run: |
+          set -euo pipefail
+          cat > measure.py <<'PY'
+          import sys,os,subprocess as sp,statistics as st
+          for path,reps in [('x.bam',8),('paired.bam',16),('trio.bam',16),('long.bam',4),('synthetic',1)]:
+              processes=[sp.Popen(['./'+tag,path,str(reps)],stdin=sp.PIPE,stdout=sp.PIPE,text=True)for tag in ['original','proposed']]
+              meta=[p.stdout.readline().strip()for p in processes]
+              assert meta[0]==meta[1] and meta[0].startswith('READY'),meta
+              print('FILE',path,meta[0],'reps',reps)
+              for op in (['1','15','150','151','10001'] if path=='synthetic'else ['preloaded','decode','skip']):
+                  cols=[[],[]]
+                  for loop in range(-4,16):
+                      for k in ([0,1]if loop%2==0 else[1,0]):
+                          p=processes[k]
+                          print(op,file=p.stdin,flush=True)
+                          t=float(p.stdout.readline())
+                          if loop>=0:cols[k].append(t)
+                  a,b=cols
+                  x,y=map(st.median,cols)
+                  print('TIME',path,op,cols)
+                  print('RESULT',path,op,'ms',round(x,4),round(y,4),'saved%',round(100*(1-y/x),2),'wins',sum(u>v for u,v in zip(a,b)),'of 16')
+              for p in processes:
+                  p.stdin.close()
+                  assert p.wait()==0
+          PY
+          pixi run python3 -u measure.py
+      - name: Run the candidate library tests in release mode
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD -- src
+          pixi run cargo test --locked --release --lib -- --test-threads 1
