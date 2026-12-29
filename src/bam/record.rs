@@ -1867,7 +1867,18 @@ impl Seq<'_> {
 
     /// Return decoded sequence. Complexity: O(m) with m being the read length.
     pub fn as_bytes(&self) -> Vec<u8> {
-        (0..self.len()).map(|i| self[i]).collect()
+        let mut decoded: Vec<_> = self.encoded[..self.len().div_ceil(2)]
+            .iter()
+            .flat_map(|&byte| {
+                [
+                    DECODE_BASE[usize::from(byte >> 4)],
+                    DECODE_BASE[usize::from(byte & 0x0f)],
+                ]
+            })
+            .collect();
+        // The low nibble of the last byte is padding for odd-length reads.
+        decoded.truncate(self.len());
+        decoded
     }
 
     /// Return length (in bases) of the sequence.
@@ -2702,6 +2713,19 @@ impl Iterator for BaseModificationsIter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_seq_as_bytes() {
+        let encoded = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let bases = b"=ACMGRSVTWYHKDBN";
+        for len in 0..=bases.len() {
+            let seq = Seq {
+                encoded: &encoded[..len.div_ceil(2)],
+                len,
+            };
+            assert_eq!(seq.as_bytes(), &bases[..len]);
+        }
+    }
 
     #[test]
     fn test_cigar_string() {
