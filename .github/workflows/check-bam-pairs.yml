@@ -1,0 +1,148 @@
+name: Compare safe paths for converting packed BAM sequences
+on:
+  push:
+    branches: ['verify/bam-pairs-66ac747']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 66ac747bff5fd71b97c5d384aaa9a5938ab92a20
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm the project revision and fixture sizes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 66ac747bff5fd71b97c5d384aaa9a5938ab92a20
+          grep -m1 'model name' /proc/cpuinfo
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/daler/pybedtools/efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1/pybedtools/test/data/x.bam -o x.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/deeptools/deepTools/b83f1706e5bc0d9d66a03a417b027e9b5f0c2c75/pydeeptools/deeptools/test/test_data/paired_chr2L.bam -o paired.bam
+          test "$(stat -c %s x.bam)" = 1932594
+          test "$(stat -c %s paired.bam)" = 512363
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
+        with:
+          locked: true
+          cache: false
+      - name: Compare identical preloaded records and complete BAM reads
+        run: |
+          set -euo pipefail
+          pixi run rustc --version
+          mkdir -p examples
+          cat > examples/pairs.rs <<'RS'
+          use rust_htslib::bam::{self, Read, Record, record::Seq};
+          use std::{hint::black_box,time::Instant};
+          const CODES: &[u8] = b"=ACMGRSVTWYHKDBN";
+
+          fn current(s: &Seq<'_>) -> Vec<u8> { s.as_bytes() }
+          fn push(s: &Seq<'_>) -> Vec<u8> {
+              let (pairs,tail) = s.encoded.split_at(s.len()/2);
+              let mut out=Vec::with_capacity(s.len());
+              for &b in pairs {
+                  out.push(CODES[(b>>4) as usize]);
+                  out.push(CODES[(b&15) as usize]);
+              }
+              if s.len()%2!=0 { out.push(CODES[(tail[0]>>4) as usize]); }
+              out
+          }
+          fn extend(s: &Seq<'_>) -> Vec<u8> {
+              let (pairs,tail) = s.encoded.split_at(s.len()/2);
+              let mut out=Vec::with_capacity(s.len());
+              for &b in pairs {
+                  out.extend_from_slice(&[CODES[(b>>4) as usize],CODES[(b&15) as usize]]);
+              }
+              if s.len()%2!=0 { out.push(CODES[(tail[0]>>4) as usize]); }
+              out
+          }
+          fn chunks(s: &Seq<'_>) -> Vec<u8> {
+              let (pairs,tail)=s.encoded.split_at(s.len()/2);
+              let mut out=vec![0;s.len()];
+              for (dst,&b) in out.chunks_exact_mut(2).zip(pairs) {
+                  dst[0]=CODES[(b>>4) as usize];
+                  dst[1]=CODES[(b&15) as usize];
+              }
+              if s.len()%2!=0 { out[s.len()-1]=CODES[(tail[0]>>4) as usize]; }
+              out
+          }
+          fn flatten(s: &Seq<'_>) -> Vec<u8> {
+              let mut v: Vec<_>=s.encoded[..s.len().div_ceil(2)].iter().flat_map(|&b| {
+                  [CODES[(b>>4) as usize], CODES[(b&15) as usize]]
+              }).collect();
+              v.truncate(s.len());
+              v
+          }
+          type Decode=fn(&Seq<'_>)->Vec<u8>;
+          const F:[Decode;5]=[current,push,extend,chunks,flatten];
+          fn timed(label:&str,mut run:impl FnMut(Decode)) {
+              for f in F {run(f)}
+              let mut results:[Vec<f64>;5]=Default::default();
+              for rev in 0..2 {
+                  for offset in 0..5 {
+                      for k in [0,1,4,2,3] {
+                          let i=if rev==0 {(k+offset)%5} else {(9-k+offset)%5};
+                          let t=Instant::now();
+                          run(F[i]);
+                          results[i].push(t.elapsed().as_secs_f64()*1000.0);
+                      }
+                  }
+              }
+              println!("TIME {} {:?}",label,results);
+              let wins:Vec<_>=results.iter().map(|col|col.iter().zip(&results[0]).filter(|(x,y)|x<y).count()).collect();
+              let med:Vec<_>=results.iter_mut().map(|col|{col.sort_by(f64::total_cmp);(col[4]+col[5])/2.0}).collect();
+              println!("RESULT {} median ms {:.4?} wins {:?}",label,med,wins);
+          }
+          fn from_seq(seq:&[u8])->Record {
+              let mut rec=Record::new();
+              rec.set(b"r",None,seq,&vec![30;seq.len()]);
+              rec
+          }
+          fn main() {
+              let packed:Vec<u8>=(0..=255).collect();
+              for n in 0..=512 {
+                  let rec=from_seq(&vec![b'A';n]);
+                  let mut seq=rec.seq();
+                  seq.encoded=&packed;
+                  let expected=seq.as_bytes();
+                  for f in F {assert_eq!(f(&seq),expected)}
+              }
+              println!("CHECK 513 lengths including all byte values; order current push extend chunks flatten");
+              for path in std::env::args().skip(1) {
+                  let rows:Vec<_>=bam::Reader::from_path(&path).unwrap().records().map(Result::unwrap).collect();
+                  let bases:usize=rows.iter().map(Record::seq_len).sum();
+                  let odd=rows.iter().filter(|r|r.seq_len()%2!=0).count();
+                  println!("FILE {} {} reads {} bases {} odd",path,rows.len(),bases,odd);
+                  for rec in &rows {
+                      let s=rec.seq();
+                      let expected=s.as_bytes();
+                      for f in F {assert_eq!(f(&s),expected)}
+                  }
+                  if bases==0 {continue}
+                  let repeat=(5_000_000/bases).clamp(1,100);
+                  timed(&format!("decoded-{}-x{}",path,repeat),|f|{
+                      for _ in 0..repeat {for r in &rows {black_box(f(&r.seq()));}}
+                  });
+                  if bases>100000 {
+                      timed(&format!("read-{}",path), |f|{
+                          let mut rdr=bam::Reader::from_path(&path).unwrap();
+                          let mut r=Record::new();
+                          while let Some(x)=rdr.read(&mut r) {x.unwrap();black_box(f(&r.seq()));}
+                      });
+                  }
+              }
+              for n in [1,15,75,150,151,250,1001,10_000,50001] {
+                  let rec=from_seq(&CODES.iter().copied().cycle().take(n).collect::<Vec<_>>());
+                  let seq=rec.seq();
+                  timed(&format!("sim-{}",n),|f| {
+                      for _ in 0..(4_000_000/n).min(100_000){black_box(f(black_box(&seq)));}
+                  });
+              }
+          }
+          RS
+          pixi run cargo run --no-default-features --release --example pairs -- test/test.bam test/test_spliced_reads.bam x.bam paired.bam
+          git diff --exit-code HEAD -- src/
