@@ -1,0 +1,432 @@
+name: Compare BAM field export with samtools on x86 and ARM
+on:
+  push:
+    branches: ['verify/bam-table-output-d7cc265']
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'star-explosion/rust-htslib'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d7cc2651b74a5e7dd219ce3bc00111d4a1747010
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm the project revision and fixture sizes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d7cc2651b74a5e7dd219ce3bc00111d4a1747010
+          test "$(git rev-parse HEAD^)" = 66ac747bff5fd71b97c5d384aaa9a5938ab92a20
+          git rev-parse HEAD HEAD^
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/bam/record.rs
+          grep -m1 'model name' /proc/cpuinfo
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/daler/pybedtools/efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1/pybedtools/test/data/x.bam -o x.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/deeptools/deepTools/b83f1706e5bc0d9d66a03a417b027e9b5f0c2c75/pydeeptools/deeptools/test/test_data/paired_chr2L.bam -o paired.bam
+          test "$(stat -c %s x.bam)" = 1932594
+          test "$(stat -c %s paired.bam)" = 512363
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
+        with:
+          locked: true
+          cache: false
+      - name: Install native libraries
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libssl-dev libbz2-dev liblzma-dev libcurl4-openssl-dev samtools
+          samtools --version | sed -n '1p'
+      - name: Verify two additional real BAM fixtures
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/samtools/htsjdk/0c954897a52fd826d1a214531a47225b4629d94a/src/test/resources/htsjdk/samtools/cram/CEUTrio.HiSeq.WGS.b37.NA12878.20.first.8000.bam -o trio.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/samtools/htsjdk/0c954897a52fd826d1a214531a47225b4629d94a/src/test/resources/htsjdk/samtools/longreads/NA12878.m64020_190210_035026.chr21.5011316.5411316.unmapped.bam -o long.bam
+          test "$(stat -c %s trio.bam)" = 979232
+          test "$(stat -c %s long.bam)" = 2208342
+      - name: Build the parent and candidate under the same Cargo lockfile
+        run: |
+          set -euo pipefail
+          pixi run rustc --version
+          mkdir -p examples
+          cat > examples/compare.rs <<'RS'
+          use rust_htslib::bam::{Read, Reader, Record};
+          use std::{fs::File, hint::black_box, io::{self, BufRead, BufWriter, Write}, time::Instant};
+
+          fn export(input: &str, output: &str) -> usize {
+              let mut reader = Reader::from_path(input).unwrap();
+              let mut writer = BufWriter::with_capacity(65536, File::create(output).unwrap());
+              let mut record = Record::new();
+              let mut quality = Vec::new();
+              let mut rows = 0;
+              while let Some(status) = reader.read(&mut record) {
+                  status.unwrap();
+                  let decoded = record.seq().as_bytes();
+                  writer.write_all(record.qname()).unwrap();
+                  writer.write_all(b"\t").unwrap();
+                  writer.write_all(if decoded.is_empty() { b"*" } else { &decoded }).unwrap();
+                  writer.write_all(b"\t").unwrap();
+                  let scores = record.qual();
+                  if scores.first().is_none_or(|&q| q == 255) {
+                      writer.write_all(b"*").unwrap();
+                  } else {
+                      quality.clear();
+                      quality.extend(scores.iter().map(|&q| q + 33));
+                      writer.write_all(&quality).unwrap();
+                  }
+                  writer.write_all(b"\n").unwrap();
+                  rows += 1;
+              }
+              writer.flush().unwrap();
+              rows
+          }
+
+          fn read_decode(input: &str) -> usize {
+              let mut reader = Reader::from_path(input).unwrap();
+              let mut record = Record::new();
+              let mut rows = 0;
+              while let Some(status) = reader.read(&mut record) {
+                  status.unwrap();
+                  black_box(record.seq().as_bytes());
+                  rows += 1;
+              }
+              rows
+          }
+
+          fn main() {
+              let output = std::env::args().nth(1).unwrap();
+              for line in io::stdin().lock().lines() {
+                  let line = line.unwrap();
+                  let mut args = line.split_whitespace();
+                  let input = args.next().unwrap();
+                  let mode = args.next().unwrap();
+                  let count: usize = args.next().unwrap().parse().unwrap();
+                  let start = Instant::now();
+                  let mut rows = 0;
+                  for _ in 0..count {
+                      rows += match mode {
+                          "export" => export(input, &output),
+                          "decode" => read_decode(input),
+                          _ => unreachable!(),
+                      };
+                  }
+                  let millis = start.elapsed().as_secs_f64() * 1000.0 / count as f64;
+                  println!("{} {:.8}", rows, millis);
+                  io::stdout().flush().unwrap();
+              }
+          }
+          RS
+          git show HEAD^:src/bam/record.rs > src/bam/record.rs
+          git diff --exit-code HEAD^ -- src
+          pixi run cargo build --release --example compare
+          cp target/release/examples/compare original
+          pixi run cargo clean -p rust-htslib --release
+          git show HEAD:src/bam/record.rs > src/bam/record.rs
+          git diff --exit-code HEAD -- src
+          pixi run cargo build --locked --release --example compare
+          cp target/release/examples/compare proposed
+          ! cmp -s original proposed
+          git diff --exit-code HEAD -- src
+      - name: Compare all output bytes, then time balanced orders with two original processes
+        run: |
+          set -euo pipefail
+          cat > compare.py <<'PY'
+          import filecmp
+          import itertools
+          import json
+          import platform
+          import statistics as st
+          import subprocess as sp
+          from pathlib import Path
+
+          print("HOST",platform.machine())
+          def synthetic(length):
+              path=f"length{length}.bam"
+              letters="=ACMGRSVTWYHKDBN"*2
+              with sp.Popen(["samtools","view","-b","-o",path,"-"],stdin=sp.PIPE,text=True) as p:
+                  p.stdin.write("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:fixture\tLN:128\n")
+                  for i in range(65536):
+                      first=i%16
+                      seq=letters[first:first+length] or "*"
+                      qual="I"*length or "*"
+                      p.stdin.write(f"r{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq}\t{qual}\n")
+                  p.stdin.close()
+                  assert p.wait()==0
+              return path
+
+          def prepare(path):
+              ref=Path(path+".tsv")
+              with sp.Popen(["samtools","view",path],stdout=sp.PIPE) as view,ref.open("wb") as out:
+                  cut=sp.run(["cut","-f1,10,11"],stdin=view.stdout,stdout=out,check=True)
+                  assert view.wait()==0
+              with ref.open("rb") as f:
+                  lengths=[0 if (seq:=line.split(b"\t",2)[1])==b"*" else len(seq) for line in f]
+              n=len(lengths)
+              assert n>0
+              print("INPUT",path,n,"empty",lengths.count(0),"1-3",sum(1<=k<=3 for k in lengths),"min",min(lengths),"max",max(lengths),"total_bases",sum(lengths),"tsv_bytes",ref.stat().st_size)
+              return n
+
+          versions=["original","proposed","original"]
+          order=list(itertools.permutations(range(3)))
+          children=[sp.Popen(["./"+name,f"export{i}.tsv"],stdin=sp.PIPE,stdout=sp.PIPE,text=True) for i,name in enumerate(versions)]
+          def run(i,path,mode,reps):
+              p=children[i]
+              print(path,mode,reps,file=p.stdin,flush=True)
+              rows,ms=p.stdout.readline().strip().split()
+              assert int(rows)==counts[path]*reps and float(ms)>0
+              return float(ms)
+          def same(path):
+              for i in range(len(children)):
+                  assert filecmp.cmp(path+".tsv",f"export{i}.tsv",shallow=False),(i,path)
+                  filecmp.clear_cache()
+
+          print("ORDER",versions,"permutations",order)
+          samples=["x.bam","paired.bam","trio.bam","long.bam"]
+          public=samples+["test/test.bam","test/test_spliced_reads.bam"]
+          edge=[synthetic(n) for n in range(4)]
+          counts={p:prepare(p) for p in public+edge}
+          assert sum(counts[p] for p in public)==66543 and all(counts[p]==65536 for p in edge)
+          for path in public+edge:
+              for i in range(3):
+                  run(i,path,"export",1)
+              same(path)
+              print("MATCH",path,counts[path],"all three processes match samtools fields 1,10,11")
+          for path in samples+edge:
+              for mode in ["export","decode"]:
+                  reps=3 if path in samples else 4
+                  values=[[] for _ in versions]
+                  for j in range(-6,18):
+                      for i in order[j%6]:
+                          t=run(i,path,mode,reps)
+                          if j>=0:values[i].append(t)
+                  if mode=="export":same(path)
+                  a,b,c=values
+                  gains=[100*(1-y/x) for x,y in zip(a,b)]
+                  controls=[100*(1-z/x) for x,z in zip(a,c)]
+                  other=[100*(1-y/z) for y,z in zip(b,c)]
+                  print("RAW",path,mode,json.dumps(values,separators=(',',':')))
+                  print("RESULT",path,mode,"ms",*[round(st.median(v),4) for v in values],"paired_pct_saved",round(st.median(gains),3),"wins",sum(t>0 for t in gains),"other_baseline",round(st.median(other),3),"same_code_pct",round(st.median(controls),3))
+          for p in children:
+              p.stdin.close()
+              assert p.wait()==0
+          print("PASS public records",sum(counts[p]for p in public),"synthetic",sum(counts[p]for p in edge),"all exports exact")
+          PY
+          pixi run python3 -u compare.py
+  arm64:
+    if: github.repository == 'star-explosion/rust-htslib'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d7cc2651b74a5e7dd219ce3bc00111d4a1747010
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm the project revision and fixture sizes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d7cc2651b74a5e7dd219ce3bc00111d4a1747010
+          test "$(git rev-parse HEAD^)" = 66ac747bff5fd71b97c5d384aaa9a5938ab92a20
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/bam/record.rs
+          test "$(uname -m)" = aarch64
+          git rev-parse HEAD HEAD^
+          lscpu
+          # The upstream Pixi manifest and lock only target x86_64.
+          sed -i 's/^platforms = \["linux-64"\]$/platforms = ["linux-aarch64"]/' pixi.toml
+          grep -Fx 'platforms = ["linux-aarch64"]' pixi.toml
+          mv pixi.lock pixi.x86.lock
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/daler/pybedtools/efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1/pybedtools/test/data/x.bam -o x.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/deeptools/deepTools/b83f1706e5bc0d9d66a03a417b027e9b5f0c2c75/pydeeptools/deeptools/test/test_data/paired_chr2L.bam -o paired.bam
+          test "$(stat -c %s x.bam)" = 1932594
+          test "$(stat -c %s paired.bam)" = 512363
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
+        with:
+          locked: false
+          cache: false
+      - name: Install native libraries
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libssl-dev libbz2-dev liblzma-dev libcurl4-openssl-dev samtools
+          samtools --version | sed -n '1p'
+      - name: Verify two additional real BAM fixtures
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/samtools/htsjdk/0c954897a52fd826d1a214531a47225b4629d94a/src/test/resources/htsjdk/samtools/cram/CEUTrio.HiSeq.WGS.b37.NA12878.20.first.8000.bam -o trio.bam
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/samtools/htsjdk/0c954897a52fd826d1a214531a47225b4629d94a/src/test/resources/htsjdk/samtools/longreads/NA12878.m64020_190210_035026.chr21.5011316.5411316.unmapped.bam -o long.bam
+          test "$(stat -c %s trio.bam)" = 979232
+          test "$(stat -c %s long.bam)" = 2208342
+      - name: Build the parent and candidate under the same Cargo lockfile
+        run: |
+          set -euo pipefail
+          pixi run rustc --version
+          mkdir -p examples
+          cat > examples/compare.rs <<'RS'
+          use rust_htslib::bam::{Read, Reader, Record};
+          use std::{fs::File, hint::black_box, io::{self, BufRead, BufWriter, Write}, time::Instant};
+
+          fn export(input: &str, output: &str) -> usize {
+              let mut reader = Reader::from_path(input).unwrap();
+              let mut writer = BufWriter::with_capacity(65536, File::create(output).unwrap());
+              let mut record = Record::new();
+              let mut quality = Vec::new();
+              let mut rows = 0;
+              while let Some(status) = reader.read(&mut record) {
+                  status.unwrap();
+                  let decoded = record.seq().as_bytes();
+                  writer.write_all(record.qname()).unwrap();
+                  writer.write_all(b"\t").unwrap();
+                  writer.write_all(if decoded.is_empty() { b"*" } else { &decoded }).unwrap();
+                  writer.write_all(b"\t").unwrap();
+                  let scores = record.qual();
+                  if scores.first().is_none_or(|&q| q == 255) {
+                      writer.write_all(b"*").unwrap();
+                  } else {
+                      quality.clear();
+                      quality.extend(scores.iter().map(|&q| q + 33));
+                      writer.write_all(&quality).unwrap();
+                  }
+                  writer.write_all(b"\n").unwrap();
+                  rows += 1;
+              }
+              writer.flush().unwrap();
+              rows
+          }
+
+          fn read_decode(input: &str) -> usize {
+              let mut reader = Reader::from_path(input).unwrap();
+              let mut record = Record::new();
+              let mut rows = 0;
+              while let Some(status) = reader.read(&mut record) {
+                  status.unwrap();
+                  black_box(record.seq().as_bytes());
+                  rows += 1;
+              }
+              rows
+          }
+
+          fn main() {
+              let output = std::env::args().nth(1).unwrap();
+              for line in io::stdin().lock().lines() {
+                  let line = line.unwrap();
+                  let mut args = line.split_whitespace();
+                  let input = args.next().unwrap();
+                  let mode = args.next().unwrap();
+                  let count: usize = args.next().unwrap().parse().unwrap();
+                  let start = Instant::now();
+                  let mut rows = 0;
+                  for _ in 0..count {
+                      rows += match mode {
+                          "export" => export(input, &output),
+                          "decode" => read_decode(input),
+                          _ => unreachable!(),
+                      };
+                  }
+                  let millis = start.elapsed().as_secs_f64() * 1000.0 / count as f64;
+                  println!("{} {:.8}", rows, millis);
+                  io::stdout().flush().unwrap();
+              }
+          }
+          RS
+          git show HEAD^:src/bam/record.rs > src/bam/record.rs
+          git diff --exit-code HEAD^ -- src
+          pixi run cargo build --release --example compare
+          cp target/release/examples/compare original
+          pixi run cargo clean -p rust-htslib --release
+          git show HEAD:src/bam/record.rs > src/bam/record.rs
+          git diff --exit-code HEAD -- src
+          pixi run cargo build --locked --release --example compare
+          cp target/release/examples/compare proposed
+          ! cmp -s original proposed
+          git diff --exit-code HEAD -- src
+      - name: Compare all output bytes, then time balanced orders with two original processes
+        run: |
+          set -euo pipefail
+          cat > compare.py <<'PY'
+          import filecmp
+          import itertools
+          import json
+          import platform
+          import statistics as st
+          import subprocess as sp
+          from pathlib import Path
+
+          print("HOST",platform.machine())
+          def synthetic(length):
+              path=f"length{length}.bam"
+              letters="=ACMGRSVTWYHKDBN"*2
+              with sp.Popen(["samtools","view","-b","-o",path,"-"],stdin=sp.PIPE,text=True) as p:
+                  p.stdin.write("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:fixture\tLN:128\n")
+                  for i in range(65536):
+                      first=i%16
+                      seq=letters[first:first+length] or "*"
+                      qual="I"*length or "*"
+                      p.stdin.write(f"r{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq}\t{qual}\n")
+                  p.stdin.close()
+                  assert p.wait()==0
+              return path
+
+          def prepare(path):
+              ref=Path(path+".tsv")
+              with sp.Popen(["samtools","view",path],stdout=sp.PIPE) as view,ref.open("wb") as out:
+                  cut=sp.run(["cut","-f1,10,11"],stdin=view.stdout,stdout=out,check=True)
+                  assert view.wait()==0
+              with ref.open("rb") as f:
+                  lengths=[0 if (seq:=line.split(b"\t",2)[1])==b"*" else len(seq) for line in f]
+              n=len(lengths)
+              assert n>0
+              print("INPUT",path,n,"empty",lengths.count(0),"1-3",sum(1<=k<=3 for k in lengths),"min",min(lengths),"max",max(lengths),"total_bases",sum(lengths),"tsv_bytes",ref.stat().st_size)
+              return n
+
+          versions=["original","proposed","original"]
+          order=list(itertools.permutations(range(3)))
+          children=[sp.Popen(["./"+name,f"export{i}.tsv"],stdin=sp.PIPE,stdout=sp.PIPE,text=True) for i,name in enumerate(versions)]
+          def run(i,path,mode,reps):
+              p=children[i]
+              print(path,mode,reps,file=p.stdin,flush=True)
+              rows,ms=p.stdout.readline().strip().split()
+              assert int(rows)==counts[path]*reps and float(ms)>0
+              return float(ms)
+          def same(path):
+              for i in range(len(children)):
+                  assert filecmp.cmp(path+".tsv",f"export{i}.tsv",shallow=False),(i,path)
+                  filecmp.clear_cache()
+
+          print("ORDER",versions,"permutations",order)
+          samples=["x.bam","paired.bam","trio.bam","long.bam"]
+          public=samples+["test/test.bam","test/test_spliced_reads.bam"]
+          edge=[synthetic(n) for n in range(4)]
+          counts={p:prepare(p) for p in public+edge}
+          assert sum(counts[p] for p in public)==66543 and all(counts[p]==65536 for p in edge)
+          for path in public+edge:
+              for i in range(3):
+                  run(i,path,"export",1)
+              same(path)
+              print("MATCH",path,counts[path],"all three processes match samtools fields 1,10,11")
+          for path in samples+edge:
+              for mode in ["export","decode"]:
+                  reps=3 if path in samples else 4
+                  values=[[] for _ in versions]
+                  for j in range(-6,18):
+                      for i in order[j%6]:
+                          t=run(i,path,mode,reps)
+                          if j>=0:values[i].append(t)
+                  if mode=="export":same(path)
+                  a,b,c=values
+                  gains=[100*(1-y/x) for x,y in zip(a,b)]
+                  controls=[100*(1-z/x) for x,z in zip(a,c)]
+                  other=[100*(1-y/z) for y,z in zip(b,c)]
+                  print("RAW",path,mode,json.dumps(values,separators=(',',':')))
+                  print("RESULT",path,mode,"ms",*[round(st.median(v),4) for v in values],"paired_pct_saved",round(st.median(gains),3),"wins",sum(t>0 for t in gains),"other_baseline",round(st.median(other),3),"same_code_pct",round(st.median(controls),3))
+          for p in children:
+              p.stdin.close()
+              assert p.wait()==0
+          print("PASS public records",sum(counts[p]for p in public),"synthetic",sum(counts[p]for p in edge),"all exports exact")
+          PY
+          pixi run python3 -u compare.py
